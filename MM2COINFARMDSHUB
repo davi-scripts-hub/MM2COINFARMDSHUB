@@ -1,0 +1,353 @@
+--[[
+    Auto Coin Farm - DS HUB 3.0 (Murder Mystery 2)
+    Estrutura confirmada:
+      Workspace.<Mapa>.CoinContainer.Coin_Server (Part/MeshPart)
+        ├── CoinVisual
+        └── TouchInterest   -> coleta por toque físico
+
+    Versão corrigida:
+      [FIX 1] Toggle do AutoFarm religa corretamente (checa coroutine morta)
+      [FIX 2] FlyToCoin ativa PlatformStand enquanto move sozinho
+      [FIX 3] Empurrão final até a moeda pra garantir o toque
+      [FIX 4] GetCoinContainer prioriza mapa com moedas de verdade
+      [FIX 5] Removeu TweenService não usado
+      [FIX 6] Noclip restaura CanCollide original (não força tudo true)
+      [FIX 7] FlyToCoin não compete com Humanoid quando Fly está off
+      [FIX 8] Timeout adaptativo por distância
+]]
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace        = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ==========================================
+-- CONFIGURAÇÕES
+-- ==========================================
+local Config = {
+    AutoFarmEnabled = false,
+    FlyEnabled      = false,
+    NoclipEnabled   = false,
+    FlySpeed        = 60,
+    FarmSpeed       = 45,   -- studs/seg
+    CollectRadius   = 2,    -- distância pra "tocar" e coletar
+    MinCoinAge      = 0.15, -- pausa mínima entre moedas
+}
+
+local State = {
+    Character        = nil,
+    Humanoid         = nil,
+    RootPart         = nil,
+    FlyConnection    = nil,
+    NoclipConnection = nil,
+    FarmThread       = nil,
+    CurrentTarget    = nil,
+    NoclipOriginals  = {},  -- [FIX 6] guarda CanCollide original
+}
+
+-- ==========================================
+-- LOCALIZAÇÃO DO CoinContainer
+-- [FIX 4] Prioriza mapas cujo CoinContainer tem moedas dentro
+-- ==========================================
+local function GetCoinContainer()
+    local best, bestCount = nil, 0
+    for _, obj in ipairs(Workspace:GetChildren()) do
+        if obj:IsA("Model") or obj:IsA("Folder") then
+            local cc = obj:FindFirstChild("CoinContainer")
+            if cc and cc:IsA("Folder") then
+                local n = #cc:GetChildren()
+                if n > bestCount then
+                    best, bestCount = cc, n
+                end
+            end
+        end
+    end
+    if best then return best end
+    return Workspace:FindFirstChild("CoinContainer", true)
+end
+
+-- ==========================================
+-- FLY
+-- ==========================================
+local function StopFly()
+    if State.FlyConnection then
+        State.FlyConnection:Disconnect()
+        State.FlyConnection = nil
+    end
+    if State.RootPart then
+        local bv = State.RootPart:FindFirstChild("FlyVelocity"); if bv then bv:Destroy() end
+        local bg = State.RootPart:FindFirstChild("FlyGyro");     if bg then bg:Destroy() end
+    end
+    if State.Humanoid then
+        State.Humanoid.PlatformStand = false
+    end
+end
+
+local function StartFly()
+    if not State.RootPart or not State.Humanoid then return end
+    StopFly()
+    State.Humanoid.PlatformStand = true
+
+    local bv = Instance.new("BodyVelocity")
+    bv.Name = "FlyVelocity"
+    bv.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+    bv.Velocity = Vector3.zero
+    bv.Parent = State.RootPart
+
+    local bg = Instance.new("BodyGyro")
+    bg.Name = "FlyGyro"
+    bg.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
+    bg.P = 10000; bg.D = 500
+    bg.Parent = State.RootPart
+
+    State.FlyConnection = RunService.Heartbeat:Connect(function()
+        if not Config.FlyEnabled or not State.RootPart or not State.Humanoid then return end
+        -- durante o farm, o FarmLoop controla o BodyVelocity
+        if Config.AutoFarmEnabled and State.CurrentTarget then return end
+
+        local cam  = Workspace.CurrentCamera
+        local move = State.Humanoid.MoveDirection
+        local dir  = Vector3.zero
+
+        if move.Magnitude > 0 then
+            dir = Vector3.new(move.X, 0, move.Z)
+            if dir.Magnitude > 0 then dir = dir.Unit end
+        end
+        if UserInputService:IsKeyDown(Enum.KeyCode.Space)     then dir = dir + Vector3.new(0, 1, 0) end
+        if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then dir = dir - Vector3.new(0, 1, 0) end
+        if dir.Magnitude > 0 then dir = dir.Unit end
+
+        bv.Velocity = dir * Config.FlySpeed
+        bg.CFrame   = cam.CFrame
+    end)
+end
+
+-- ==========================================
+-- NOCLIP
+-- [FIX 6] Guarda estado original e restaura fielmente
+-- ==========================================
+local function StartNoclip()
+    if State.NoclipConnection then return end
+    State.NoclipOriginals = {}
+
+    State.NoclipConnection = RunService.Stepped:Connect(function()
+        if not Config.NoclipEnabled or not State.Character then return end
+        for _, p in ipairs(State.Character:GetDescendants()) do
+            if p:IsA("BasePart") and p.CanCollide then
+                if State.NoclipOriginals[p] == nil then
+                    State.NoclipOriginals[p] = true
+                end
+                p.CanCollide = false
+            end
+        end
+    end)
+end
+
+local function StopNoclip()
+    if State.NoclipConnection then
+        State.NoclipConnection:Disconnect()
+        State.NoclipConnection = nil
+    end
+    -- Restaura só o que a gente desligou
+    for part in pairs(State.NoclipOriginals) do
+        if typeof(part) == "Instance" and part.Parent then
+            part.CanCollide = true
+        end
+    end
+    State.NoclipOriginals = {}
+end
+
+-- ==========================================
+-- DETECÇÃO DE COLETA
+-- ==========================================
+local function IsCoinAvailable(coin)
+    if not coin or not coin.Parent then return false end
+    if coin.Parent.Name ~= "CoinContainer" then return false end
+    if coin.Transparency and coin.Transparency >= 0.9 then return false end
+    return true
+end
+
+local function GetNearestCoin()
+    local container = GetCoinContainer()
+    if not container or not State.RootPart then return nil end
+
+    local nearest, minDist = nil, math.huge
+    local rootPos = State.RootPart.Position
+    for _, coin in ipairs(container:GetChildren()) do
+        if coin:IsA("BasePart") and IsCoinAvailable(coin) then
+            local d = (rootPos - coin.Position).Magnitude
+            if d < minDist then
+                minDist = d
+                nearest = coin
+            end
+        end
+    end
+    return nearest, minDist
+end
+
+-- ==========================================
+-- MOVIMENTO ATÉ A MOEDA
+-- [FIX 2] PlatformStand ligado durante o trajeto (evita briga com Humanoid)
+-- [FIX 3] Empurrão final até colar na moeda (garante TouchInterest)
+-- [FIX 7] Usa Fly quando ativo, BodyVelocity temporário quando não
+-- [FIX 8] Timeout proporcional à distância
+-- ==========================================
+local function FlyToCoin(coin)
+    if not coin or not State.RootPart or not State.Humanoid then return end
+    State.CurrentTarget = coin
+
+    -- [FIX 2] PlatformStand durante o trajeto
+    local prevPlatformStand = State.Humanoid.PlatformStand
+    State.Humanoid.PlatformStand = true
+
+    -- pega BodyVelocity do Fly ou cria temporário
+    local bv = State.RootPart:FindFirstChild("FlyVelocity")
+    local bg = State.RootPart:FindFirstChild("FlyGyro")
+    local tempVel, tempGyro
+
+    if not bv then
+        tempVel = Instance.new("BodyVelocity")
+        tempVel.Name = "FarmVelocity"
+        tempVel.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+        tempVel.Velocity = Vector3.zero
+        tempVel.Parent = State.RootPart
+        bv = tempVel
+    end
+    if not bg then
+        tempGyro = Instance.new("BodyGyro")
+        tempGyro.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
+        tempGyro.P = 10000; tempGyro.D = 500
+        tempGyro.Parent = State.RootPart
+        bg = tempGyro
+    end
+
+    -- [FIX 8] Timeout proporcional à distância inicial
+    local startDist = (State.RootPart.Position - coin.Position).Magnitude
+    local deadline  = tick() + math.clamp(startDist / Config.FarmSpeed * 2, 3, 15)
+
+    while Config.AutoFarmEnabled
+       and IsCoinAvailable(coin)
+       and State.Humanoid and State.Humanoid.Health > 0
+       and tick() < deadline do
+
+        local root = State.RootPart
+        if not root then break end
+
+        local delta = coin.Position - root.Position
+        local dist  = delta.Magnitude
+
+        if dist <= Config.CollectRadius then
+            -- [FIX 3] empurrão final até encostar de fato
+            if dist > 0.5 then
+                bv.Velocity = delta.Unit * math.max(Config.FarmSpeed * 0.5, dist * 10)
+                task.wait(0.06)
+            end
+            break
+        end
+
+        local speed = math.min(Config.FarmSpeed, dist * 4) -- desacelera perto
+        bv.Velocity = delta.Unit * speed
+        bg.CFrame   = CFrame.new(root.Position, coin.Position)
+
+        task.wait(0.05)
+    end
+
+    if bv then bv.Velocity = Vector3.zero end
+    if tempVel  then tempVel:Destroy()  end
+    if tempGyro then tempGyro:Destroy() end
+
+    -- Restaura estado
+    if State.Humanoid then
+        State.Humanoid.PlatformStand = prevPlatformStand
+    end
+    State.CurrentTarget = nil
+end
+
+-- ==========================================
+-- LOOP DO FARM
+-- ==========================================
+local function FarmLoop()
+    while Config.AutoFarmEnabled do
+        if not State.Character or not State.Humanoid or State.Humanoid.Health <= 0 then
+            task.wait(0.5)
+            continue
+        end
+
+        local coin = GetNearestCoin()
+        if coin then
+            FlyToCoin(coin)
+            task.wait(Config.MinCoinAge)
+        else
+            task.wait(1) -- nenhuma moeda visível, espera respawn/mapa
+        end
+    end
+end
+
+-- ==========================================
+-- GERENCIAMENTO DE PERSONAGEM
+-- ==========================================
+local function OnCharacterAdded(char)
+    State.Character = char
+    State.Humanoid  = char:WaitForChild("Humanoid", 10)
+    State.RootPart  = char:WaitForChild("HumanoidRootPart", 10)
+
+    if Config.FlyEnabled    and State.RootPart then StartFly()    end
+    if Config.NoclipEnabled                  then StartNoclip()   end
+end
+
+local function OnCharacterRemoving()
+    StopFly()
+    StopNoclip()
+    State.Character      = nil
+    State.Humanoid       = nil
+    State.RootPart       = nil
+    State.CurrentTarget  = nil
+end
+
+if LocalPlayer.Character then OnCharacterAdded(LocalPlayer.Character) end
+LocalPlayer.CharacterAdded:Connect(OnCharacterAdded)
+LocalPlayer.CharacterRemoving:Connect(OnCharacterRemoving)
+
+-- ==========================================
+-- API PÚBLICA (integração DS HUB)
+-- ==========================================
+local API = {}
+
+-- [FIX 1] Toggle do AutoFarm religa corretamente
+function API.ToggleAutoFarm(state)
+    Config.AutoFarmEnabled = state and true or false
+    if Config.AutoFarmEnabled then
+        if not State.FarmThread or coroutine.status(State.FarmThread) == "dead" then
+            State.FarmThread = task.spawn(FarmLoop)
+        end
+    else
+        State.FarmThread = nil
+    end
+end
+
+function API.ToggleFly(state)
+    Config.FlyEnabled = state and true or false
+    if Config.FlyEnabled then StartFly() else StopFly() end
+end
+
+function API.ToggleNoclip(state)
+    Config.NoclipEnabled = state and true or false
+    if Config.NoclipEnabled then StartNoclip() else StopNoclip() end
+end
+
+function API.SetFlySpeed(v)  Config.FlySpeed  = v end
+function API.SetFarmSpeed(v) Config.FarmSpeed = v end
+
+function API.GetStatus()
+    return {
+        AutoFarm = Config.AutoFarmEnabled,
+        Fly      = Config.FlyEnabled,
+        Noclip   = Config.NoclipEnabled,
+        Target   = State.CurrentTarget and State.CurrentTarget.Name or nil,
+        FarmAlive = State.FarmThread and coroutine.status(State.FarmThread) or "nil",
+    }
+end
+
+return API
